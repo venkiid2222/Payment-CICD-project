@@ -1,0 +1,166 @@
+# ============================================================
+#  Prometheus Alert Rules — Payment Service
+#  Author: Venkatesh Nagelli | HCL Technologies
+# ============================================================
+
+groups:
+
+  # ── SLO Alerts ─────────────────────────────────────────────
+  - name: payment-service-slo
+    rules:
+
+      - alert: PaymentServiceHighLatencyP95
+        expr: |
+          histogram_quantile(0.95,
+            sum(rate(http_server_requests_seconds_bucket{
+              namespace="payments-prod",
+              status!~"5.."
+            }[5m])) by (le)
+          ) * 1000 > 200
+        for: 2m
+        labels:
+          severity: warning
+          team: payments-devops
+          slo: latency
+        annotations:
+          summary: "Payment service p95 latency > 200ms"
+          description: "p95 latency is {{ $value | printf \"%.0f\" }}ms (threshold: 200ms). Check recent deployments."
+          runbook: "https://wiki.hcl-internal.com/runbooks/payment-latency"
+          dashboard: "https://grafana.hcl-internal.com/d/payment-service"
+
+      - alert: PaymentServiceHighLatencyP99
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(http_server_requests_seconds_bucket{
+              namespace="payments-prod"
+            }[5m])) by (le)
+          ) * 1000 > 500
+        for: 3m
+        labels:
+          severity: critical
+          team: payments-devops
+          slo: latency
+          pagerduty: "true"
+        annotations:
+          summary: "🚨 Payment service p99 latency > 500ms"
+          description: "p99 latency is {{ $value | printf \"%.0f\" }}ms. Immediate investigation required."
+          runbook: "https://wiki.hcl-internal.com/runbooks/payment-latency"
+
+      - alert: PaymentServiceHighErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{
+            namespace="payments-prod",
+            status=~"5.."
+          }[5m]))
+          /
+          sum(rate(http_server_requests_seconds_count{
+            namespace="payments-prod"
+          }[5m])) * 100 > 0.1
+        for: 1m
+        labels:
+          severity: critical
+          team: payments-devops
+          slo: availability
+          pagerduty: "true"
+        annotations:
+          summary: "🚨 Payment service error rate > 0.1%"
+          description: "Error rate is {{ $value | printf \"%.2f\" }}%. SLO breach in progress."
+          runbook: "https://wiki.hcl-internal.com/runbooks/payment-errors"
+
+  # ── Infrastructure Alerts ────────────────────────────────
+  - name: payment-service-infrastructure
+    rules:
+
+      - alert: PaymentServicePodCrashLooping
+        expr: |
+          increase(kube_pod_container_status_restarts_total{
+            namespace="payments-prod",
+            container="payment-service"
+          }[15m]) > 3
+        for: 0m
+        labels:
+          severity: critical
+          pagerduty: "true"
+        annotations:
+          summary: "Pod {{ $labels.pod }} is crash-looping"
+          description: "{{ $value }} restarts in 15 minutes. Check logs immediately."
+
+      - alert: PaymentServicePodsNotReady
+        expr: |
+          kube_deployment_status_replicas_ready{
+            namespace="payments-prod",
+            deployment="payment-service"
+          }
+          <
+          kube_deployment_spec_replicas{
+            namespace="payments-prod",
+            deployment="payment-service"
+          }
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Payment service has fewer ready pods than desired"
+          description: "{{ $value }} ready pods < desired. Check pod events."
+
+      - alert: PaymentServiceHighMemory
+        expr: |
+          sum(container_memory_working_set_bytes{
+            namespace="payments-prod",
+            container="payment-service"
+          }) by (pod)
+          /
+          sum(kube_pod_container_resource_limits{
+            namespace="payments-prod",
+            container="payment-service",
+            resource="memory"
+          }) by (pod) * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pod {{ $labels.pod }} memory usage > 85%"
+          description: "Memory: {{ $value | printf \"%.0f\" }}% of limit. Risk of OOMKill."
+
+      - alert: PaymentServiceHighCPU
+        expr: |
+          sum(rate(container_cpu_usage_seconds_total{
+            namespace="payments-prod",
+            container="payment-service"
+          }[5m])) by (pod)
+          /
+          sum(kube_pod_container_resource_limits{
+            namespace="payments-prod",
+            container="payment-service",
+            resource="cpu"
+          }) by (pod) * 100 > 80
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Pod {{ $labels.pod }} CPU usage > 80%"
+          description: "CPU: {{ $value | printf \"%.0f\" }}% of limit. Consider scaling."
+
+  # ── Canary / Rollout Alerts ──────────────────────────────
+  - name: payment-service-rollout
+    rules:
+
+      - alert: CanaryHighErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{
+            namespace="payments-prod",
+            service="payment-service-canary",
+            status=~"5.."
+          }[2m]))
+          /
+          sum(rate(http_server_requests_seconds_count{
+            namespace="payments-prod",
+            service="payment-service-canary"
+          }[2m])) * 100 > 1
+        for: 1m
+        labels:
+          severity: critical
+          pagerduty: "true"
+        annotations:
+          summary: "🚨 Canary has elevated error rate — rollback recommended"
+          description: "Canary error rate: {{ $value | printf \"%.2f\" }}%"

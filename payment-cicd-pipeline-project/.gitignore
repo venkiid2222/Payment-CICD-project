@@ -1,0 +1,54 @@
+# Java / Maven
+target/
+*.class
+*.jar
+*.war
+*.ear
+
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+override.tf
+override.tf.json
+
+# Helm
+*.tgz
+
+# Secrets — NEVER commit these
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/
+.env
+.env.*
+**/values-secret*.yaml
+**/secret*.yaml
+
+# Docker
+.dockerignore
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Test output
+/tmp/
+trivy-report.txt
+dependency-check-report.*

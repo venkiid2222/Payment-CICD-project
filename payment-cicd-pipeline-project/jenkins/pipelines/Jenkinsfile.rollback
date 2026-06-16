@@ -1,0 +1,140 @@
+#!/usr/bin/env groovy
+// ============================================================
+//  Payment Service — Emergency Rollback Pipeline
+//  Rolls back to the previous stable image in ECR
+//  Author: Venkatesh Nagelli | HCL Technologies
+// ============================================================
+
+@Library('payment-shared-libs') _
+
+pipeline {
+    agent { label 'kubectl-agent' }
+
+    parameters {
+        choice(
+            name: 'ROLLBACK_ENV',
+            choices: ['prod', 'uat', 'qa', 'dev'],
+            description: 'Environment to roll back'
+        )
+        string(
+            name: 'TARGET_IMAGE_TAG',
+            defaultValue: '',
+            description: 'Specific image tag to roll back to (leave blank for previous stable)'
+        )
+        string(
+            name: 'INCIDENT_TICKET',
+            defaultValue: '',
+            description: 'JIRA incident ticket (e.g. INC-5678) — required for prod'
+        )
+    }
+
+    environment {
+        APP_NAME     = "payment-service"
+        ECR_REGISTRY = "${env.AWS_ACCOUNT_ID}.dkr.ecr.us-east-1.amazonaws.com"
+        AWS_REGION   = "us-east-1"
+        SLACK_WEBHOOK = credentials('slack-webhook-payments')
+    }
+
+    stages {
+
+        stage('🔍 Identify Rollback Target') {
+            steps {
+                script {
+                    if (params.TARGET_IMAGE_TAG) {
+                        env.ROLLBACK_TAG = params.TARGET_IMAGE_TAG
+                    } else {
+                        // Get previous stable tag from ECR (second-latest image)
+                        env.ROLLBACK_TAG = sh(
+                            script: """
+                                aws ecr describe-images \
+                                  --repository-name ${APP_NAME} \
+                                  --region ${AWS_REGION} \
+                                  --query 'sort_by(imageDetails,&imagePushedAt)[-2].imageTags[0]' \
+                                  --output text
+                            """,
+                            returnStdout: true
+                        ).trim()
+                    }
+                    echo "🎯 Rolling back ${params.ROLLBACK_ENV} to: ${env.ROLLBACK_TAG}"
+                }
+            }
+        }
+
+        stage('✅ Rollback Approval') {
+            when { expression { params.ROLLBACK_ENV == 'prod' } }
+            steps {
+                script {
+                    if (!params.INCIDENT_TICKET) {
+                        error("❌ INCIDENT_TICKET is required for production rollbacks.")
+                    }
+                    notifySlack.send(
+                        "⚠️  *PRODUCTION ROLLBACK requested*\nTarget: `${env.ROLLBACK_TAG}`\nTicket: `${params.INCIDENT_TICKET}`\nApprove: ${env.BUILD_URL}",
+                        "warning"
+                    )
+                    timeout(time: 10, unit: 'MINUTES') {
+                        input(
+                            message: "Confirm rollback to ${env.ROLLBACK_TAG} on PRODUCTION?",
+                            ok: "🔄 Execute Rollback",
+                            submitter: "devops-leads,release-managers,on-call-engineers"
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('🔄 Execute Rollback') {
+            steps {
+                sh """
+                    NAMESPACE="payments-${params.ROLLBACK_ENV}"
+
+                    echo "── Rolling back Argo Rollout to ${env.ROLLBACK_TAG} ──"
+                    kubectl set image rollout/${APP_NAME} \
+                      ${APP_NAME}=${ECR_REGISTRY}/${APP_NAME}:${env.ROLLBACK_TAG} \
+                      -n \$NAMESPACE
+
+                    echo "── Promoting rollback immediately ──"
+                    kubectl argo rollouts promote ${APP_NAME} \
+                      --full \
+                      -n \$NAMESPACE
+
+                    echo "── Waiting for rollback to complete ──"
+                    kubectl argo rollouts status ${APP_NAME} \
+                      -n \$NAMESPACE \
+                      --timeout 10m
+                """
+            }
+        }
+
+        stage('🩺 Post-Rollback Health Check') {
+            steps {
+                sh "bash scripts/health-checks/smoke-test.sh ${params.ROLLBACK_ENV}"
+                sh """
+                    bash scripts/health-checks/slo-check.sh \
+                      --env ${params.ROLLBACK_ENV} \
+                      --latency-p95-ms 200 \
+                      --error-rate-pct 0.1 \
+                      --window-minutes 5
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                notifySlack.send(
+                    "✅ *ROLLBACK COMPLETE* | `${APP_NAME}` on *${params.ROLLBACK_ENV}* is now running `${env.ROLLBACK_TAG}`\nTicket: `${params.INCIDENT_TICKET}`",
+                    "good"
+                )
+            }
+        }
+        failure {
+            script {
+                notifySlack.send(
+                    "🚨 *ROLLBACK FAILED* | Manual intervention required!\nEnv: ${params.ROLLBACK_ENV} | Ticket: ${params.INCIDENT_TICKET}\nBuild: ${env.BUILD_URL}",
+                    "danger"
+                )
+            }
+        }
+    }
+}

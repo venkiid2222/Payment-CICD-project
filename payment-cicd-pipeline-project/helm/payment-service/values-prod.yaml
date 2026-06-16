@@ -1,0 +1,183 @@
+# ============================================================
+#  Helm Values — Payment Service — PRODUCTION
+#  Author: Venkatesh Nagelli | HCL Technologies
+# ============================================================
+
+replicaCount: 3
+
+image:
+  repository: ""         # set by pipeline: ECR_REPO
+  tag: ""                # set by pipeline: IMAGE_TAG
+  pullPolicy: IfNotPresent
+
+# ── Resource limits ───────────────────────────────────────────
+resources:
+  requests:
+    cpu: "500m"
+    memory: "512Mi"
+  limits:
+    cpu: "1000m"
+    memory: "1Gi"
+
+# ── Argo Rollout (canary strategy) ───────────────────────────
+rollout:
+  enabled: true
+  strategy: canary
+  canary:
+    initialWeight: 5
+    steps:
+      - setWeight: 5
+      - pause:
+          duration: 5m
+      - analysis:
+          templates:
+            - templateName: payment-latency-check
+      - setWeight: 25
+      - pause:
+          duration: 10m
+      - analysis:
+          templates:
+            - templateName: payment-error-rate-check
+      - setWeight: 50
+      - pause:
+          duration: 10m
+      - setWeight: 100
+
+# ── HPA ───────────────────────────────────────────────────────
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 20
+  targetCPUUtilizationPercentage: 65
+  targetMemoryUtilizationPercentage: 75
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+# ── Pod Disruption Budget ────────────────────────────────────
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 2
+
+# ── Service ───────────────────────────────────────────────────
+service:
+  type: ClusterIP
+  port: 8080
+  targetPort: 8080
+
+# ── Ingress ───────────────────────────────────────────────────
+ingress:
+  enabled: true
+  className: alb
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /actuator/health
+    alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+    alb.ingress.kubernetes.io/certificate-arn: ""   # set via tfvars
+  hosts:
+    - host: payment.hcl-internal.com
+      paths:
+        - path: /
+          pathType: Prefix
+
+# ── Probes ───────────────────────────────────────────────────
+livenessProbe:
+  httpGet:
+    path: /actuator/health/liveness
+    port: 8080
+  initialDelaySeconds: 30
+  periodSeconds: 15
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /actuator/health/readiness
+    port: 8080
+  initialDelaySeconds: 15
+  periodSeconds: 10
+  failureThreshold: 3
+
+# ── Config ───────────────────────────────────────────────────
+config:
+  SPRING_PROFILES_ACTIVE: "prod"
+  LOG_LEVEL: "INFO"
+  SERVER_PORT: "8080"
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://otel-collector.monitoring:4317"
+  OTEL_SERVICE_NAME: "payment-service"
+  MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE: "health,info,prometheus,metrics"
+
+# ── Secrets (from AWS Secrets Manager via ESO) ───────────────
+externalSecret:
+  enabled: true
+  secretStoreRef:
+    name: aws-secrets-manager
+    kind: ClusterSecretStore
+  data:
+    - secretKey: DB_PASSWORD
+      remoteRef:
+        key: payment/prod/app-secrets
+        property: db_password
+    - secretKey: API_KEY
+      remoteRef:
+        key: payment/prod/app-secrets
+        property: api_key
+
+# ── Node affinity (payment-critical nodes only in prod) ───────
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: role
+              operator: In
+              values: ["payment-critical"]
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: payment-service
+          topologyKey: kubernetes.io/hostname
+
+tolerations:
+  - key: "workload"
+    operator: "Equal"
+    value: "payment-critical"
+    effect: "NoSchedule"
+
+# ── Security context ─────────────────────────────────────────
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+# ── Monitoring ───────────────────────────────────────────────
+serviceMonitor:
+  enabled: true
+  interval: 15s
+  path: /actuator/prometheus
+
+global:
+  environment: prod
+  buildNumber: ""   # set by pipeline

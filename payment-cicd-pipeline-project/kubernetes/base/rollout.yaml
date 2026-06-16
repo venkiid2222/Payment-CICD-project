@@ -1,0 +1,224 @@
+# ============================================================
+#  Argo Rollout — Payment Service — Canary + Analysis
+#  Author: Venkatesh Nagelli | HCL Technologies
+# ============================================================
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: payment-service
+  namespace: payments-prod
+  labels:
+    app.kubernetes.io/name: payment-service
+    app.kubernetes.io/managed-by: helm
+    compliance: pci-dss
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payment-service
+
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payment-service
+        app.kubernetes.io/version: "{{ .Values.image.tag }}"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/actuator/prometheus"
+    spec:
+      serviceAccountName: payment-service-sa
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: payment-service
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+              name: http
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: payment-service-config
+            - secretRef:
+                name: payment-service-secrets
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: role
+                    operator: In
+                    values: ["payment-critical"]
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: payment-service
+              topologyKey: kubernetes.io/hostname
+      tolerations:
+        - key: workload
+          operator: Equal
+          value: payment-critical
+          effect: NoSchedule
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: payment-service
+
+  # ── Canary Strategy ────────────────────────────────────────
+  strategy:
+    canary:
+      canaryService: payment-service-canary
+      stableService: payment-service-stable
+      trafficRouting:
+        alb:
+          ingress: payment-service-ingress
+          servicePort: 8080
+      steps:
+        # Step 1: Send 5% to canary
+        - setWeight: 5
+        # Step 2: Wait 5 min and check latency
+        - pause:
+            duration: 5m
+        - analysis:
+            templates:
+              - templateName: payment-latency-analysis
+            args:
+              - name: service-name
+                value: payment-service-canary
+        # Step 3: Increase to 25%
+        - setWeight: 25
+        - pause:
+            duration: 10m
+        - analysis:
+            templates:
+              - templateName: payment-error-rate-analysis
+            args:
+              - name: service-name
+                value: payment-service-canary
+        # Step 4: Increase to 50%
+        - setWeight: 50
+        - pause:
+            duration: 10m
+        # Step 5: Full rollout
+        - setWeight: 100
+
+      antiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution: {}
+
+---
+# ── Analysis Template: Latency ─────────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: payment-latency-analysis
+  namespace: payments-prod
+spec:
+  args:
+    - name: service-name
+  metrics:
+    - name: p95-latency
+      interval: 2m
+      count: 3
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            histogram_quantile(0.95,
+              sum(rate(http_server_requests_seconds_bucket{
+                service="{{args.service-name}}",
+                status!~"5.."
+              }[2m])) by (le)
+            ) * 1000
+      successCondition: result[0] < 200    # p95 < 200ms
+
+    - name: p99-latency
+      interval: 2m
+      count: 3
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            histogram_quantile(0.99,
+              sum(rate(http_server_requests_seconds_bucket{
+                service="{{args.service-name}}"
+              }[2m])) by (le)
+            ) * 1000
+      successCondition: result[0] < 500    # p99 < 500ms
+
+---
+# ── Analysis Template: Error Rate ──────────────────────────
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: payment-error-rate-analysis
+  namespace: payments-prod
+spec:
+  args:
+    - name: service-name
+  metrics:
+    - name: error-rate
+      interval: 2m
+      count: 5
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring:9090
+          query: |
+            sum(rate(http_server_requests_seconds_count{
+              service="{{args.service-name}}",
+              status=~"5.."
+            }[2m]))
+            /
+            sum(rate(http_server_requests_seconds_count{
+              service="{{args.service-name}}"
+            }[2m])) * 100
+      successCondition: result[0] < 0.1    # error rate < 0.1%
